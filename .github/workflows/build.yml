@@ -1,0 +1,113 @@
+name: Build JL-Mod with own log
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: woesss/JL-Mod
+          ref: f723a190c0bdb44b31c3bc0ead6f8665c7ea517d
+          submodules: true
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+      - name: Add own logging
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          base = Path("app/src/main/java/ru/playsoftware/j2meloader")
+          Path(base/"util/LogUtils.java").write_text('''package ru.playsoftware.j2meloader.util;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.OutputStream;
+          import java.io.PrintStream;
+          import java.util.Map;
+
+          import ru.playsoftware.j2meloader.config.Config;
+
+          /** Keeps its own log, so it works when Android's logcat is switched off. */
+          public class LogUtils {
+          	private static final int LIMIT = 256 * 1024;
+          	private static final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+          	private static boolean installed;
+
+          	public static synchronized void init() {
+          		if (installed) return;
+          		installed = true;
+          		System.setOut(tee(System.out));
+          		System.setErr(tee(System.err));
+          	}
+
+          	private static PrintStream tee(final PrintStream original) {
+          		return new PrintStream(new OutputStream() {
+          			@Override
+          			public void write(int b) {
+          				write(new byte[]{(byte) b}, 0, 1);
+          			}
+
+          			@Override
+          			public void write(byte[] b, int off, int len) {
+          				original.write(b, off, len);
+          				append(b, off, len);
+          			}
+
+          			@Override
+          			public void flush() {
+          				original.flush();
+          			}
+          		}, true);
+          	}
+
+          	private static synchronized void append(byte[] b, int off, int len) {
+          		buffer.write(b, off, len);
+          		if (buffer.size() > LIMIT) {
+          			byte[] all = buffer.toByteArray();
+          			buffer.reset();
+          			buffer.write(all, all.length - LIMIT / 2, LIMIT / 2);
+          		}
+          	}
+
+          	public static void writeLog() throws IOException {
+          		StringBuilder sb = new StringBuilder("=== Threads ===\\n");
+          		for (Map.Entry<Thread, StackTraceElement[]> e : Thread.getAllStackTraces().entrySet()) {
+          			Thread t = e.getKey();
+          			sb.append('\\n').append(t.getName()).append(" [").append(t.getState()).append("]\\n");
+          			for (StackTraceElement frame : e.getValue()) {
+          				sb.append("    at ").append(frame).append('\\n');
+          			}
+          		}
+          		sb.append("\\n=== Program output ===\\n");
+          		File logFile = new File(Config.getEmulatorDir(), "log.txt");
+          		try (FileOutputStream out = new FileOutputStream(logFile)) {
+          			out.write(sb.toString().getBytes("UTF-8"));
+          			synchronized (LogUtils.class) {
+          				buffer.writeTo(out);
+          			}
+          		}
+          	}
+          }
+          ''')
+          app = base/"EmulatorApplication.java"
+          s = app.read_text()
+          a = "super.attachBaseContext(base);\n"
+          b = "import ru.playsoftware.j2meloader.util.FileUtils;\n"
+          assert s.count(a) == 1 and s.count(b) == 1
+          s = s.replace(a, a + "\t\tLogUtils.init();\n").replace(b, b + "import ru.playsoftware.j2meloader.util.LogUtils;\n")
+          app.write_text(s)
+          PY
+      - name: Build
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleEmulatorDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JL-Mod-log-build
+          path: app/build/outputs/apk/emulator/debug/*.apk
